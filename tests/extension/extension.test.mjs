@@ -114,3 +114,20 @@ test("reorder leaves items alone that are already in place", async () => {
   assert.ok(!moved.includes("a"));
   assert.ok(moved.includes("c"));
 });
+
+test("a folder is not removed when moving a bookmark out of it failed", async () => {
+  nodes.set("900", { id: "900", parentId: "1" });
+  const { move, removeTree } = chrome.bookmarks;
+  const removed = [];
+  chrome.bookmarks.move = async () => { throw new Error("Can't find parent bookmark for id."); };
+  chrome.bookmarks.removeTree = async (id) => { removed.push(id); };
+  try {
+    const remove = { op: "remove", nativeId: "900" };
+    await applyCommand({ batchId: "x", ops: [{ op: "move", nativeId: "901", parentNativeId: "902", index: 0 }, remove] });
+    assert.deepEqual(removed, []);
+    await applyCommand({ batchId: "y", ops: [remove] });
+    assert.deepEqual(removed, ["900"]);
+  } finally {
+    Object.assign(chrome.bookmarks, { move, removeTree });
+  }
+});

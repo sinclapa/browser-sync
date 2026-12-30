@@ -4,10 +4,15 @@ import { send } from "./ws-connection.js";
 
 export async function applyCommand(message) {
   const created = [];
+  let moveFailed = false;
   for (const op of message.ops ?? []) {
+    // A bookmark that couldn't be moved may still be inside the folder about to be removed.
+    // The host sends the remove again after the next snapshot.
+    if (op.op === "remove" && moveFailed) continue;
     try {
       await applyOp(op, created);
     } catch (err) {
+      if (op.op === "move") moveFailed = true;
       console.error("[BrowserSync] failed to apply op", op, err);
     }
   }
