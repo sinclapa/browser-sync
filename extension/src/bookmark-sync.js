@@ -1,7 +1,7 @@
 import { send } from "./ws-connection.js";
 import { touch, getAll as getAllModified, remove as removeModified } from "./modified-tracker.js";
 import { enqueue as enqueueDeletion, getAll as getQueuedDeletions, clear as clearQueuedDeletions } from "./pending-deletions.js";
-import { isApplyingRemote } from "./remote-apply-state.js";
+import { isEcho, isCreateEcho } from "./remote-apply-state.js";
 
 const ROLE_BY_ROOT_INDEX = ["bookmarksBar", "other", "mobile"];
 
@@ -25,7 +25,7 @@ export function registerBookmarkListeners() {
 }
 
 async function onCreated(id, node) {
-  if (isApplyingRemote() || knownRootNativeIds.has(id)) return;
+  if (knownRootNativeIds.has(id) || (await isCreateEcho(id))) return;
   const timestamp = await touch(id);
   await send("event", {
     op: "created",
@@ -39,36 +39,34 @@ async function onCreated(id, node) {
 }
 
 async function onRemoved(id) {
-  if (isApplyingRemote() || knownRootNativeIds.has(id)) return;
+  if (knownRootNativeIds.has(id) || isEcho("removed", id)) return;
   const timestamp = new Date().toISOString();
-  await removeModified(id);
 
   // Persist BEFORE attempting to send. This is the only trustworthy delete signal we ever get,
   // and it usually fires with no live socket (MV3 tears the worker down every ~30s). Dropping
   // it left the host inferring deletion from snapshot absence instead — see pending-deletions.js.
   await enqueueDeletion(id, timestamp);
-  const delivered = await send("event", { op: "removed", nativeId: id, timestamp });
-  if (delivered) await clearQueuedDeletions([id]);
+  await removeModified(id);
+  await send("event", { op: "removed", nativeId: id, timestamp });
+}
+
+/// The host has applied these deletions. Only this clears them: a successful socket write says
+/// nothing about whether the host got as far as acting on it. Resending is harmless.
+export function onRemovedAck(nativeIds) {
+  return clearQueuedDeletions(nativeIds ?? []);
 }
 
 /// Delivers deletes that happened while disconnected. Called on every connect BEFORE the
 /// snapshot is sent, so the host has already applied them — meaning those items are legitimately
 /// absent from the snapshot that follows, rather than looking like an unexplained disappearance.
 export async function flushPendingDeletions() {
-  const queued = await getQueuedDeletions();
-  if (queued.length === 0) return;
-
-  const delivered = [];
-  for (const { nativeId, timestamp } of queued) {
-    if (!(await send("event", { op: "removed", nativeId, timestamp }))) break; // socket gone; keep the rest for next time
-    delivered.push(nativeId);
+  for (const { nativeId, timestamp } of await getQueuedDeletions()) {
+    if (!(await send("event", { op: "removed", nativeId, timestamp }))) break; // socket gone; retried on the next connect
   }
-
-  if (delivered.length > 0) await clearQueuedDeletions(delivered);
 }
 
 async function onChanged(id, changeInfo) {
-  if (isApplyingRemote() || knownRootNativeIds.has(id)) return;
+  if (knownRootNativeIds.has(id) || isEcho("changed", id, changeInfo)) return;
   const timestamp = await touch(id);
   await send("event", {
     op: "changed",
@@ -80,7 +78,7 @@ async function onChanged(id, changeInfo) {
 }
 
 async function onMoved(id, moveInfo) {
-  if (isApplyingRemote() || knownRootNativeIds.has(id)) return;
+  if (knownRootNativeIds.has(id) || isEcho("moved", id, moveInfo)) return;
   const timestamp = await touch(id);
   await send("event", {
     op: "moved",
@@ -92,7 +90,6 @@ async function onMoved(id, moveInfo) {
 }
 
 async function onChildrenReordered(parentId, reorderInfo) {
-  if (isApplyingRemote()) return;
   // onChildrenReordered reports a whole folder's children being reindexed at once, not a
   // single node — synthesize one `reordered` (position-only) event per child so the host's
   // SyncEngine can treat it exactly like an ordinary move.

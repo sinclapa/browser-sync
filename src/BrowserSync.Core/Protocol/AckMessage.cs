@@ -7,6 +7,13 @@ public class AckCreatedItem
     public string NativeId { get; set; } = string.Empty;
 }
 
+/// <summary>Host -&gt; client: these deletions have been applied, so the extension can drop them
+/// from its durable queue.</summary>
+public class RemovedAckMessage : BsMessage
+{
+    public List<string> NativeIds { get; set; } = [];
+}
+
 /// <summary>Client -&gt; host, sent after a `command` batch has been applied locally.</summary>
 public class AckMessage : BsMessage
 {

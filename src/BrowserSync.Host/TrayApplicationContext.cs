@@ -4,7 +4,6 @@ using BrowserSync.Core.Protocol;
 using BrowserSync.Host.Duplicates;
 using BrowserSync.Host.Hosting;
 using BrowserSync.Host.Startup;
-using BrowserSync.Host.WebSocketServer;
 using Microsoft.AspNetCore.Builder;
 
 namespace BrowserSync.Host;
@@ -13,8 +12,7 @@ public sealed class TrayApplicationContext : ApplicationContext
 {
     private readonly WebApplication _app;
     private readonly ReconciliationHostedService _reconciliation;
-    private readonly ConnectionRegistry _registry;
-    private readonly DuplicateReportStore _duplicateReports;
+    private readonly DuplicateCleanup _duplicateCleanup;
     private readonly ClientStatsStore _clientStats;
     private readonly NotifyIconManager _tray;
     private readonly System.Windows.Forms.Timer _statusTimer;
@@ -23,17 +21,15 @@ public sealed class TrayApplicationContext : ApplicationContext
     public TrayApplicationContext(
         WebApplication app,
         ReconciliationHostedService reconciliation,
-        ConnectionRegistry registry,
-        DuplicateReportStore duplicateReports,
+        DuplicateCleanup duplicateCleanup,
         ClientStatsStore clientStats)
     {
         _app = app;
         _reconciliation = reconciliation;
-        _registry = registry;
-        _duplicateReports = duplicateReports;
+        _duplicateCleanup = duplicateCleanup;
         _clientStats = clientStats;
 
-        _tray = new NotifyIconManager();
+        _tray = new NotifyIconManager(HostInstance.Current.IsTest);
         _tray.SyncNowRequested += async (_, _) => await SyncNowAsync();
         _tray.OpenLogsRequested += (_, _) => OpenLogs();
         _tray.RemoveDuplicatesRequested += async (_, _) => await RemoveDuplicatesAsync();
@@ -71,43 +67,42 @@ public sealed class TrayApplicationContext : ApplicationContext
         Process.Start(new ProcessStartInfo { FileName = AppPaths.LogsDirectory, UseShellExecute = true });
     }
 
-    /// <summary>Sends a targeted `remove` command for every duplicate bookmark most recently
-    /// detected (see `duplicates-*.json` in the logs folder) on each currently-connected
-    /// browser. These are orphan native bookmarks the canonical store has no mapping for, so
-    /// they're removed directly by native ID rather than through the normal sync-engine path.</summary>
+    /// <summary>Scans now, shows exactly what would go, and removes it only on an explicit Yes.</summary>
     private async Task RemoveDuplicatesAsync()
     {
-        var removedAny = false;
-        var totalRemoved = 0;
-
-        foreach (var connection in _registry.All)
+        try
         {
-            var duplicates = _duplicateReports.Get(connection.ClientId);
-            if (duplicates.Count == 0)
-                continue;
+            var found = await _duplicateCleanup.ScanAsync();
+            var groups = found.Values.SelectMany(g => g).ToList();
+            var total = groups.Sum(g => g.NativeIdsToRemove.Count);
+            if (total == 0)
+            {
+                ShowInfo("No duplicates found on any connected browser.");
+                return;
+            }
 
-            var ops = duplicates
-                .SelectMany(g => g.NativeIdsToRemove)
-                .Select(nativeId => new SyncCommandOp { Op = SyncCommandOpKind.Remove, CanonicalId = Guid.Empty, NativeId = nativeId })
-                .ToList();
-            if (ops.Count == 0)
-                continue;
+            const int maxListed = 15;
+            var lines = groups.Take(maxListed)
+                .Select(g => $"  {g.NativeIdsToRemove.Count} x {(g.Kind == SnapshotNodeKind.Folder ? "folder and its contents: " : "")}{g.Title}");
+            var more = groups.Count > maxListed ? $"\n  ...and {groups.Count - maxListed} more (see the logs folder)" : "";
+            var answer = MessageBox.Show(
+                $"Delete {total} duplicate(s), counted across both browsers? One copy of each is kept.\n\n{string.Join("\n", lines)}{more}",
+                "BrowserSync", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            if (answer != DialogResult.Yes)
+                return;
 
-            await connection.SendAsync(new SyncCommandMessage { ClientId = connection.ClientId, BatchId = Guid.NewGuid(), Ops = ops }, CancellationToken.None);
-            _duplicateReports.Clear(connection.ClientId);
-            removedAny = true;
-            totalRemoved += ops.Count;
+            var removed = await _duplicateCleanup.RemoveAsync(found);
+            ShowInfo($"Asked the browsers to remove {removed} duplicate(s).");
         }
-
-        MessageBox.Show(
-            removedAny
-                ? $"Removed {totalRemoved} duplicate bookmark(s). Give it a moment, then use \"Sync now\" to confirm."
-                : "No duplicates currently detected on any connected browser. Duplicates are (re)detected every time a browser sends a snapshot — try \"Sync now\" first.",
-            "BrowserSync",
-            MessageBoxButtons.OK,
-            MessageBoxIcon.Information);
+        catch (Exception ex)
+        {
+            Serilog.Log.Error(ex, "Removing duplicates failed");
+            ShowInfo("Removing duplicates failed; see the logs folder.");
+        }
     }
 
+    private static void ShowInfo(string text) =>
+        MessageBox.Show(text, "BrowserSync", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
     private void Quit()
     {

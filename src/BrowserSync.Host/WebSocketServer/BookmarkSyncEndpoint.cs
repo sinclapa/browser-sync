@@ -14,6 +14,17 @@ public static class BookmarkSyncEndpoint
             return;
         }
 
+        // Browsers let any web page open a WebSocket to 127.0.0.1, so without this a site could
+        // pose as the extension and delete bookmarks. A page cannot forge its Origin header.
+        var origin = context.Request.Headers.Origin.ToString();
+        if (origin != HostInstance.Current.AllowedOrigin)
+        {
+            context.RequestServices.GetRequiredService<ILogger<ClientConnection>>()
+                .LogWarning("Refused a connection from origin {Origin}; only {Allowed} may connect", origin, HostInstance.Current.AllowedOrigin);
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            return;
+        }
+
         var scopeFactory = context.RequestServices.GetRequiredService<IServiceScopeFactory>();
         var registry = context.RequestServices.GetRequiredService<ConnectionRegistry>();
         var logger = context.RequestServices.GetRequiredService<ILogger<ClientConnection>>();

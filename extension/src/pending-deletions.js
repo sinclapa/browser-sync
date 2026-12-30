@@ -12,6 +12,8 @@
 // Persisting here first means a delete survives service-worker death AND host downtime, and is
 // delivered as an explicit event on the next connect. That turns deletion back into a positive,
 // trustworthy signal and removes the need to infer it from absence at all in the normal case.
+import { withStorageLock } from "./storage-lock.js";
+
 const STORAGE_KEY = "browserSyncPendingDeletions";
 
 // Bounds worst-case growth if the host is unreachable for a very long time. Far above any
@@ -24,12 +26,14 @@ async function getQueue() {
 }
 
 export async function enqueue(nativeId, timestamp) {
-  const queue = await getQueue();
-  if (queue.some((entry) => entry.nativeId === nativeId)) return;
+  await withStorageLock(async () => {
+    const queue = await getQueue();
+    if (queue.some((entry) => entry.nativeId === nativeId)) return;
 
-  queue.push({ nativeId, timestamp });
-  const trimmed = queue.length > MAX_QUEUED ? queue.slice(queue.length - MAX_QUEUED) : queue;
-  await chrome.storage.local.set({ [STORAGE_KEY]: trimmed });
+    queue.push({ nativeId, timestamp });
+    const trimmed = queue.length > MAX_QUEUED ? queue.slice(queue.length - MAX_QUEUED) : queue;
+    await chrome.storage.local.set({ [STORAGE_KEY]: trimmed });
+  });
 }
 
 export async function getAll() {
@@ -38,9 +42,11 @@ export async function getAll() {
 
 export async function clear(nativeIds) {
   const drop = new Set(nativeIds);
-  const queue = await getQueue();
-  const kept = queue.filter((entry) => !drop.has(entry.nativeId));
-  if (kept.length !== queue.length) {
-    await chrome.storage.local.set({ [STORAGE_KEY]: kept });
-  }
+  await withStorageLock(async () => {
+    const queue = await getQueue();
+    const kept = queue.filter((entry) => !drop.has(entry.nativeId));
+    if (kept.length !== queue.length) {
+      await chrome.storage.local.set({ [STORAGE_KEY]: kept });
+    }
+  });
 }

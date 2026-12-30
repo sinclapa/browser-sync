@@ -10,12 +10,19 @@ public sealed class DuplicateReportStore
 {
     private readonly ConcurrentDictionary<Guid, IReadOnlyList<DuplicateNodeGroup>> _byClient = new();
 
-    public void Set(Guid clientId, IReadOnlyList<DuplicateNodeGroup> groups) => _byClient[clientId] = groups;
+    private readonly ConcurrentDictionary<Guid, int> _versions = new();
+
+    public void Set(Guid clientId, IReadOnlyList<DuplicateNodeGroup> groups)
+    {
+        _byClient[clientId] = groups;
+        _versions.AddOrUpdate(clientId, 1, (_, v) => v + 1);
+    }
+
+    /// <summary>Changes on every new report, so a caller can tell fresh findings from old ones.</summary>
+    public int Version(Guid clientId) => _versions.GetValueOrDefault(clientId);
 
     public IReadOnlyList<DuplicateNodeGroup> Get(Guid clientId) =>
         _byClient.TryGetValue(clientId, out var groups) ? groups : [];
-
-    public void Clear(Guid clientId) => _byClient.TryRemove(clientId, out _);
 
     public IReadOnlyDictionary<Guid, IReadOnlyList<DuplicateNodeGroup>> Snapshot() =>
         new Dictionary<Guid, IReadOnlyList<DuplicateNodeGroup>>(_byClient);

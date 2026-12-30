@@ -381,15 +381,18 @@ public class SyncEngineTests
                 new BookmarkSnapshotNode { NativeId = "164", Kind = SnapshotNodeKind.Folder, Title = "Mobile favourites", Role = WellKnownRoots.MobileRole, Index = 2, LastLocalModified = T0 },
             ],
         };
-        await edgeEngine.ReconcileAsync(edgeId, BrowserKind.Edge, edgeSnapshot);
+        var edgeResult = await edgeEngine.ReconcileAsync(edgeId, BrowserKind.Edge, edgeSnapshot);
 
-        // Fan out Chrome's new items to Edge, exactly as ClientConnection.FanOutAsync would. Only
+        // Edge is sent Chrome's new items in reply to its own snapshot. Only
         // the folder resolves this pass — its child's parent-native-ID isn't knowable until Edge
         // acks the folder create and reports what native ID it assigned (the accepted v1
         // limitation: a brand-new multi-level subtree can take more than one pass to fully land).
-        var pushToEdge = await edgeEngine.BuildCommandForClientAsync(edgeId, chromeResult.ForOthers);
-        var folderCreate = Assert.Single(pushToEdge.Ops, o => o.Op == SyncCommandOpKind.Create && o.Title == "Raspberry PI");
+        var folderCreate = Assert.Single(edgeResult.ForRequester.Ops, o => o.Op == SyncCommandOpKind.Create && o.Title == "Raspberry PI");
         Assert.Equal("164", folderCreate.ParentNativeId); // Edge's OWN native ID for the Mobile root, not "3"
+
+        // Chrome's fan-out of the same item must not send that unacknowledged create again.
+        var pushToEdge = await edgeEngine.BuildCommandForClientAsync(edgeId, chromeResult.ForOthers);
+        Assert.DoesNotContain(pushToEdge.Ops, o => o.Op == SyncCommandOpKind.Create);
     }
 
     [Fact]

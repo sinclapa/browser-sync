@@ -16,7 +16,8 @@ public sealed class SyncEngine(
     BrowserSyncDbContext db,
     TimeProvider timeProvider,
     PendingDeletionTracker? pendingDeletionsOverride = null,
-    IActivityLog? activityLog = null)
+    IActivityLog? activityLog = null,
+    PendingCreateTracker? pendingCreatesOverride = null)
 {
     // In production this is a DI singleton so the debounce in ProcessClientDeletedLocallyAsync
     // works across the fresh SyncEngine instance created for every message. The fallback here
@@ -24,6 +25,8 @@ public sealed class SyncEngine(
     // directly still compile and behave sensibly — reusing the SAME SyncEngine/tracker instance
     // across two ReconcileAsync calls still exercises the two-pass confirmation correctly.
     private readonly PendingDeletionTracker pendingDeletions = pendingDeletionsOverride ?? new PendingDeletionTracker();
+
+    private readonly PendingCreateTracker pendingCreates = pendingCreatesOverride ?? new PendingCreateTracker();
 
     private readonly IActivityLog activity = activityLog ?? NullActivityLog.Instance;
 
@@ -105,7 +108,18 @@ public sealed class SyncEngine(
     {
         var already = await db.ClientBookmarkMappings.FirstOrDefaultAsync(m => m.ClientId == clientId && m.NativeId == evt.NativeId);
         if (already is not null)
-            return await HandleUpdateCoreAsync(clientId, already.CanonicalId, evt); // defensive: duplicate create treated as update
+        {
+            var known = await db.CanonicalBookmarks.FindAsync(already.CanonicalId);
+            if (known is not null && IsSameItem(known, evt.Url is null ? BookmarkKind.Folder : BookmarkKind.Bookmark, evt.Title, evt.Url))
+                return await HandleUpdateCoreAsync(clientId, already.CanonicalId, evt); // defensive: duplicate create treated as update
+
+            // A browser never reuses a native ID, so a brand-new, unrelated item under a known ID
+            // means the mapping is stale. Updating through it would overwrite a real bookmark.
+            if (WellKnownRoots.IsRoot(already.CanonicalId))
+                return EventApplyResult.None;
+            db.ClientBookmarkMappings.Remove(already);
+            await db.SaveChangesAsync();
+        }
 
         var parentCanonicalId = await ResolveCanonicalParentAsync(clientId, evt.ParentNativeId);
         if (parentCanonicalId is null)
@@ -296,6 +310,41 @@ public sealed class SyncEngine(
 
     // ---- Reconciliation (full snapshot) path ----
 
+    private static bool IsSameItem(CanonicalBookmark known, BookmarkKind kind, string? title, string? url) =>
+        known.Kind == kind && (known.Title == title || (url is not null && known.Url == url));
+
+    /// <summary>
+    /// Whether a snapshot evidently comes from another browser profile than the one this client's
+    /// mappings were learned from. Client IDs are fixed per browser and native IDs are small
+    /// numbers every profile reuses, so a second profile's bookmark "5" would otherwise be taken
+    /// for an edit of the real bookmark "5" and overwrite it in the other browser.
+    ///
+    /// Judged on the whole, because a single item may legitimately have been rewritten offline:
+    /// it is a different profile if known IDs mostly hold unrelated items, or if none of a
+    /// substantial collection is there at all. <paramref name="removedNativeIds"/> are deletions
+    /// the client has reported but that aren't applied yet, so their absence is expected.
+    /// </summary>
+    public async Task<bool> LooksLikeDifferentProfileAsync(Guid clientId, SnapshotMessage snapshot, IReadOnlySet<string> removedNativeIds)
+    {
+        var known = await (
+            from m in db.ClientBookmarkMappings
+            join b in db.CanonicalBookmarks on m.CanonicalId equals b.Id
+            where m.ClientId == clientId && b.RoleRoot == RootRole.None
+            select new { m.NativeId, Item = b }).AsNoTracking().ToListAsync();
+        known.RemoveAll(k => removedNativeIds.Contains(k.NativeId));
+
+        var reported = snapshot.Nodes.Where(n => n.Role is null).ToDictionary(n => n.NativeId);
+        var present = known.Where(k => reported.ContainsKey(k.NativeId)).ToList();
+        var same = present.Count(k =>
+        {
+            var node = reported[k.NativeId];
+            return IsSameItem(k.Item, node.Kind == SnapshotNodeKind.Folder ? BookmarkKind.Folder : BookmarkKind.Bookmark, node.Title, node.Url);
+        });
+
+        return present.Count - same > same
+            || (present.Count == 0 && known.Count >= SnapshotCompletenessGuard.MinimumTrackedItemsForGuard);
+    }
+
     public async Task<ReconcileResult> ReconcileAsync(Guid clientId, BrowserKind browserKind, SnapshotMessage snapshot)
     {
         await EnsureClientAsync(clientId, browserKind);
@@ -312,7 +361,9 @@ public sealed class SyncEngine(
         // Anything this snapshot still reports resets its "missing" strike, so a one-off
         // truncated/incomplete snapshot can't accumulate confirmations across unrelated gaps.
         var presentNativeIds = filteredNodes.Select(n => n.NativeId).ToHashSet();
-        var trackedMappings = clientMappings.Where(m => !WellKnownRoots.IsRoot(m.CanonicalId)).ToList();
+        var trackedMappings = clientMappings
+            .Where(m => !WellKnownRoots.IsRoot(m.CanonicalId) && !tombstoneIds.Contains(m.CanonicalId)) // deleted items are meant to be missing
+            .ToList();
         foreach (var mapping in trackedMappings)
         {
             if (presentNativeIds.Contains(mapping.NativeId))
@@ -334,7 +385,7 @@ public sealed class SyncEngine(
         await AdoptNewFromClientAsync(clientId, diff, pendingForOthers);
         await PushNewForClientAsync(clientId, diff, requesterOps);
         await ResolveChangedAsync(clientId, diff, requesterOps, pendingForOthers);
-        await PushTombstonedRemovalsAsync(clientId, diff, requesterOps);
+        PushTombstonedRemovals(diff, requesterOps);
         var localDeletionCandidates = snapshotTooIncomplete
             ? []
             : await CollectLocalDeletionCandidatesAsync(clientId, diff);
@@ -432,6 +483,9 @@ public sealed class SyncEngine(
             if (parentNative is null)
                 continue; // parent not yet materialized for this client; retried next reconciliation
 
+            if (!pendingCreates.TryBegin(clientId, canonical.Id, timeProvider.GetUtcNow()))
+                continue; // already on its way
+
             requesterOps.Add(new SyncCommandOp
             {
                 Op = SyncCommandOpKind.Create,
@@ -516,16 +570,13 @@ public sealed class SyncEngine(
         }
     }
 
-    private async Task PushTombstonedRemovalsAsync(Guid clientId, IReadOnlyList<BookmarkDiffEntry> diff, List<SyncCommandOp> requesterOps)
+    /// <summary>The mapping is deliberately kept: sending a remove doesn't prove it was carried
+    /// out, and an item still there with no mapping would be adopted as new, undoing the delete.
+    /// Mappings of deleted items go when their tombstone is pruned.</summary>
+    private static void PushTombstonedRemovals(IReadOnlyList<BookmarkDiffEntry> diff, List<SyncCommandOp> requesterOps)
     {
         foreach (var entry in diff.Where(e => e.Kind == DiffKind.ClientHasTombstoned))
-        {
             requesterOps.Add(new SyncCommandOp { Op = SyncCommandOpKind.Remove, CanonicalId = entry.CanonicalId!.Value, NativeId = entry.NativeId });
-
-            var staleMapping = await db.ClientBookmarkMappings.FirstOrDefaultAsync(m => m.ClientId == clientId && m.CanonicalId == entry.CanonicalId);
-            if (staleMapping is not null)
-                db.ClientBookmarkMappings.Remove(staleMapping);
-        }
     }
 
     /// <summary>Finds items this client's snapshot no longer reports. Does NOT delete anything,
@@ -558,16 +609,26 @@ public sealed class SyncEngine(
     // ---- Ack path ----
 
     /// <summary>Records the native ID the browser assigned to each host-initiated create.</summary>
-    public async Task ApplyAckAsync(Guid clientId, AckMessage ack)
+    /// <returns>Items that changed between sending the create and this ack, to be sent on now.</returns>
+    public async Task<IReadOnlyList<PendingChange>> ApplyAckAsync(Guid clientId, AckMessage ack)
     {
+        var changedMeanwhile = new List<PendingChange>();
         foreach (var created in ack.Created)
         {
-            var exists = await db.ClientBookmarkMappings.AnyAsync(m => m.ClientId == clientId && m.CanonicalId == created.CanonicalId);
+            if (pendingCreates.Complete(clientId, created.CanonicalId))
+            {
+                changedMeanwhile.Add(new PendingChange(created.CanonicalId, PendingChangeKind.ContentChanged));
+                changedMeanwhile.Add(new PendingChange(created.CanonicalId, PendingChangeKind.PositionChanged));
+            }
+
+            var exists = await db.ClientBookmarkMappings.AnyAsync(m =>
+                m.ClientId == clientId && (m.CanonicalId == created.CanonicalId || m.NativeId == created.NativeId));
             if (!exists)
                 db.ClientBookmarkMappings.Add(new ClientBookmarkMapping { ClientId = clientId, CanonicalId = created.CanonicalId, NativeId = created.NativeId });
         }
 
         await db.SaveChangesAsync();
+        return changedMeanwhile;
     }
 
     // ---- Fan-out: translate canonical changes into one target client's native-ID commands ----
@@ -586,8 +647,8 @@ public sealed class SyncEngine(
                 var mapping = await FindMappingAsync(targetClientId, canonicalId);
                 if (mapping is not null)
                 {
+                    // Mapping kept on purpose; see PushTombstonedRemovals.
                     ops.Add(new SyncCommandOp { Op = SyncCommandOpKind.Remove, CanonicalId = canonicalId, NativeId = mapping.NativeId });
-                    db.ClientBookmarkMappings.Remove(mapping);
                 }
 
                 continue;
@@ -603,6 +664,9 @@ public sealed class SyncEngine(
                 var parentNative = await ResolveNativeForClientAsync(targetClientId, canonical.ParentId);
                 if (parentNative is null)
                     continue; // target doesn't have the parent yet either; retried next reconciliation
+
+                if (!pendingCreates.TryBegin(targetClientId, canonicalId, timeProvider.GetUtcNow()))
+                    continue; // already on its way; ApplyAckAsync follows up with what changed since
 
                 ops.Add(new SyncCommandOp
                 {
@@ -752,7 +816,11 @@ public sealed class SyncEngine(
             return null;
 
         var mapping = await db.ClientBookmarkMappings.FirstOrDefaultAsync(m => m.ClientId == clientId && m.NativeId == parentNativeId);
-        return mapping?.CanonicalId;
+        if (mapping is null)
+            return null;
+
+        // Mappings outlive deleted items, and a deleted folder can't be anyone's parent.
+        return await db.CanonicalBookmarks.AnyAsync(b => b.Id == mapping.CanonicalId) ? mapping.CanonicalId : null;
     }
 
     private async Task<string?> ResolveNativeForClientAsync(Guid clientId, Guid? canonicalParentId)

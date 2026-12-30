@@ -9,10 +9,11 @@ camelCase, sharing an envelope:
 
 - `type` — discriminator (see below).
 - `v` — protocol version (always `1` for now).
-- `clientId` — the extension install's persistent GUID (`crypto.randomUUID()`, stored once in
-  `chrome.storage.local`).
+- `clientId` — a fixed GUID per browser kind, see `extension/src/client-id.js`.
 - `ts` — sender's `Date.now()` / epoch milliseconds when the message was sent (not used for
   conflict resolution — see `timestamp`/`lastLocalModified` below).
+
+The host only accepts connections whose `Origin` is its own extension's ID (`HostInstance`).
 
 ## Messages
 
@@ -45,8 +46,8 @@ native ID), sent on connect and on every periodic reconciliation tick.
   ]
 }
 ```
-Root folders (native IDs `1`/`2`/`3` — Bookmarks Bar / Other / Mobile) are included; the host
-matches them to its three well-known canonical roots rather than treating them as regular nodes.
+Root folders are included, marked with `role` (`bookmarksBar`, `other`, `mobile`) because their
+native IDs vary; the host matches them to its three well-known canonical roots rather than treating them as regular nodes.
 
 `lastLocalModified` is tracked by the extension itself (in `chrome.storage.local`), because
 `chrome.bookmarks.BookmarkTreeNode` has no reliable "last modified" field — this is the value
@@ -73,13 +74,21 @@ A batch of operations the client must apply via `chrome.bookmarks.*`.
   ]
 }
 ```
-`op` is one of `create`, `update`, `move`, `remove`.
+`op` is one of `create`, `update`, `move`, `remove`, `reorder` (which carries `parentNativeId` and
+`orderedNativeIds`, the folder's whole child order).
 
 ### `ack` (client → host)
 Sent after a `command` batch has been applied, reporting the native IDs assigned to any `create`
 ops — this is how the host learns to map its canonical GUID to this client's native ID.
 ```json
 { "type": "ack", "batchId": "b2b1...", "created": [ { "canonicalId": "c1...", "nativeId": "42" } ] }
+```
+
+### `removedAck` (host → client)
+These deletions have been applied; the extension drops them from its durable queue. Anything not
+acknowledged is sent again on the next connect, which is harmless.
+```json
+{ "type": "removedAck", "nativeIds": ["10"] }
 ```
 
 ### `error` (either direction)

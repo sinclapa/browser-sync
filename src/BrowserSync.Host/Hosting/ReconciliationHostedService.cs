@@ -26,7 +26,7 @@ public sealed class ReconciliationHostedService(
 
     public async Task TriggerNowAsync(CancellationToken ct = default)
     {
-        foreach (var connection in registry.All)
+        foreach (var connection in registry.All.Concat(registry.Unverified))
         {
             try
             {

@@ -1,6 +1,8 @@
 // chrome.bookmarks.BookmarkTreeNode has no reliable "last modified" field, so the
 // extension tracks its own per-native-ID modified timestamp, sent in every `event`/`snapshot`
 // message and used by the host as the last-write-wins comparison key.
+import { withStorageLock } from "./storage-lock.js";
+
 const STORAGE_KEY = "browserSyncLastModified";
 
 async function getMap() {
@@ -18,9 +20,11 @@ export async function getAll() {
 }
 
 export async function touch(nativeId, whenIso = new Date().toISOString()) {
-  const map = await getMap();
-  map[nativeId] = whenIso;
-  await chrome.storage.local.set({ [STORAGE_KEY]: map });
+  await withStorageLock(async () => {
+    const map = await getMap();
+    map[nativeId] = whenIso;
+    await chrome.storage.local.set({ [STORAGE_KEY]: map });
+  });
   return whenIso;
 }
 
@@ -30,9 +34,11 @@ export async function get(nativeId) {
 }
 
 export async function remove(nativeId) {
-  const map = await getMap();
-  if (nativeId in map) {
-    delete map[nativeId];
-    await chrome.storage.local.set({ [STORAGE_KEY]: map });
-  }
+  await withStorageLock(async () => {
+    const map = await getMap();
+    if (nativeId in map) {
+      delete map[nativeId];
+      await chrome.storage.local.set({ [STORAGE_KEY]: map });
+    }
+  });
 }
