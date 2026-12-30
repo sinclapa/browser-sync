@@ -59,6 +59,53 @@ public class SyncSafetyTests
         }
     }
 
+    // Edge moved a bookmark out of a folder and deleted the folder while Chrome was disconnected.
+    private static async Task MoveOutThenDeleteFolderAsync(TestDb db, string destination)
+    {
+        await Engine(db).ApplyEventAsync(Edge, new BookmarkEventMessage { Op = BookmarkEventOp.Moved, NativeId = "60", ParentNativeId = destination, Index = 0, Timestamp = T0.AddMinutes(1) });
+        await Engine(db).ApplyEventAsync(Edge, new BookmarkEventMessage { Op = BookmarkEventOp.Removed, NativeId = "50", Timestamp = T0.AddMinutes(2) });
+    }
+
+    [Theory]
+    [InlineData(0)] // Edge's move is the newest change
+    [InlineData(5)] // Chrome touched the bookmark later
+    public async Task BookmarkMovedOutOfAFolderBeforeItWasDeleted_IsMovedBeforeTheFolderIsRemoved(int chromeTouchedMinutes)
+    {
+        using var db = new TestDb();
+        var kept = Node("6", "kept", parent: "5");
+        await Engine(db).ReconcileAsync(Chrome, BrowserKind.Chrome, Snapshot(Node("5", "old", folder: true), kept, Node("7", "new", 1, folder: true)));
+        await Engine(db).ReconcileAsync(Edge, BrowserKind.Edge, Snapshot(Node("50", "old", folder: true), Node("60", "kept", parent: "50"), Node("70", "new", 1, folder: true)));
+        await MoveOutThenDeleteFolderAsync(db, "70");
+
+        kept.LastLocalModified = T0.AddMinutes(chromeTouchedMinutes);
+        var result = await Engine(db).ReconcileAsync(Chrome, BrowserKind.Chrome, Snapshot(Node("5", "old", folder: true), kept, Node("7", "new", 1, folder: true)));
+
+        Assert.Equal(
+            [(SyncCommandOpKind.Move, "6", "7"), (SyncCommandOpKind.Remove, "5", null)],
+            result.ForRequester.Ops.Select(o => (o.Op, o.NativeId, o.ParentNativeId)));
+    }
+
+    [Fact]
+    public async Task DeletedFolderIsKept_UntilItsBookmarkCanBeMovedToAFolderThisBrowserLacks()
+    {
+        using var db = new TestDb();
+        BookmarkSnapshotNode[] before = [Node("5", "old", folder: true), Node("6", "kept", parent: "5")];
+        await Engine(db).ReconcileAsync(Chrome, BrowserKind.Chrome, Snapshot(before));
+        await Engine(db).ReconcileAsync(Edge, BrowserKind.Edge, Snapshot(Node("50", "old", folder: true), Node("60", "kept", parent: "50")));
+        await Engine(db).ApplyEventAsync(Edge, new BookmarkEventMessage { Op = BookmarkEventOp.Created, NativeId = "70", ParentNativeId = "1", Index = 1, Title = "new", Timestamp = T0 });
+        await MoveOutThenDeleteFolderAsync(db, "70");
+
+        var first = await Engine(db).ReconcileAsync(Chrome, BrowserKind.Chrome, Snapshot(before));
+        var create = Assert.Single(first.ForRequester.Ops);
+        Assert.Equal(SyncCommandOpKind.Create, create.Op);
+
+        await Engine(db).ApplyAckAsync(Chrome, new AckMessage { ClientId = Chrome, BatchId = Guid.NewGuid(), Created = [new() { CanonicalId = create.CanonicalId, NativeId = "7" }] });
+        var second = await Engine(db).ReconcileAsync(Chrome, BrowserKind.Chrome, Snapshot([.. before, Node("7", "new", 1, folder: true)]));
+        Assert.Equal(
+            [(SyncCommandOpKind.Move, "6"), (SyncCommandOpKind.Remove, "5")],
+            second.ForRequester.Ops.Select(o => (o.Op, o.NativeId)));
+    }
+
     [Fact]
     public async Task BookmarkSavedIntoAFolderDeletedElsewhere_DoesNotFail()
     {

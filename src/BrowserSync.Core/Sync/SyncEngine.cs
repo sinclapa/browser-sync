@@ -385,7 +385,8 @@ public sealed class SyncEngine(
         await AdoptNewFromClientAsync(clientId, diff, pendingForOthers);
         await PushNewForClientAsync(clientId, diff, requesterOps);
         await ResolveChangedAsync(clientId, diff, requesterOps, pendingForOthers);
-        PushTombstonedRemovals(diff, requesterOps);
+        var stillNeeded = await MoveOutOfDeletedFoldersAsync(clientId, snapshot.Nodes, clientMappings, tombstoneIds, requesterOps);
+        PushTombstonedRemovals(diff, stillNeeded, requesterOps);
         var localDeletionCandidates = snapshotTooIncomplete
             ? []
             : await CollectLocalDeletionCandidatesAsync(clientId, diff);
@@ -570,12 +571,59 @@ public sealed class SyncEngine(
         }
     }
 
+    /// <summary>
+    /// Removing a folder takes everything in it along. If the other browser moved an item out and
+    /// then deleted the folder while this one was disconnected, the item is still inside here, so
+    /// it has to be moved out before the folder goes, or this browser loses a live bookmark.
+    /// </summary>
+    /// <returns>Native IDs of deleted folders that must stay for now, because something in them
+    /// belongs in a folder this browser doesn't have yet. The next reconciliation finishes it.</returns>
+    private async Task<HashSet<string>> MoveOutOfDeletedFoldersAsync(
+        Guid clientId,
+        IReadOnlyList<BookmarkSnapshotNode> nodes,
+        IReadOnlyList<ClientBookmarkMapping> clientMappings,
+        IReadOnlySet<Guid> tombstoneIds,
+        List<SyncCommandOp> requesterOps)
+    {
+        var canonicalIds = clientMappings.ToDictionary(m => m.NativeId, m => m.CanonicalId);
+        var nodesById = nodes.ToDictionary(n => n.NativeId);
+        bool IsDeleted(string? nativeId) =>
+            nativeId is not null && canonicalIds.TryGetValue(nativeId, out var id) && tombstoneIds.Contains(id);
+
+        var stillNeeded = new HashSet<string>();
+        foreach (var node in nodes.Where(n => IsDeleted(n.ParentNativeId) && !IsDeleted(n.NativeId)))
+        {
+            if (!canonicalIds.TryGetValue(node.NativeId, out var canonicalId)
+                || await db.CanonicalBookmarks.FindAsync(canonicalId) is not { } canonical)
+                continue;
+
+            var destination = await ResolveNativeForClientAsync(clientId, canonical.ParentId);
+            if (destination is not null && nodesById.ContainsKey(destination))
+            {
+                requesterOps.Add(new SyncCommandOp
+                {
+                    Op = SyncCommandOpKind.Move,
+                    CanonicalId = canonical.Id,
+                    NativeId = node.NativeId,
+                    ParentNativeId = destination,
+                    Index = canonical.SortIndex,
+                });
+                continue;
+            }
+
+            for (var folder = node.ParentNativeId; IsDeleted(folder) && stillNeeded.Add(folder!);)
+                folder = nodesById.GetValueOrDefault(folder!)?.ParentNativeId;
+        }
+
+        return stillNeeded;
+    }
+
     /// <summary>The mapping is deliberately kept: sending a remove doesn't prove it was carried
     /// out, and an item still there with no mapping would be adopted as new, undoing the delete.
     /// Mappings of deleted items go when their tombstone is pruned.</summary>
-    private static void PushTombstonedRemovals(IReadOnlyList<BookmarkDiffEntry> diff, List<SyncCommandOp> requesterOps)
+    private static void PushTombstonedRemovals(IReadOnlyList<BookmarkDiffEntry> diff, IReadOnlySet<string> stillNeeded, List<SyncCommandOp> requesterOps)
     {
-        foreach (var entry in diff.Where(e => e.Kind == DiffKind.ClientHasTombstoned))
+        foreach (var entry in diff.Where(e => e.Kind == DiffKind.ClientHasTombstoned && !stillNeeded.Contains(e.NativeId!)))
             requesterOps.Add(new SyncCommandOp { Op = SyncCommandOpKind.Remove, CanonicalId = entry.CanonicalId!.Value, NativeId = entry.NativeId });
     }
 
