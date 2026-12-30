@@ -1,5 +1,5 @@
 import { onMessage, send, ensureConnected, setupReconnectAlarm } from "./ws-connection.js";
-import { registerBookmarkListeners, buildSnapshot, flushPendingDeletions } from "./bookmark-sync.js";
+import { registerBookmarkListeners, buildSnapshot, flushPendingDeletions, onRemovedAck } from "./bookmark-sync.js";
 import { applyCommand } from "./apply-remote.js";
 
 // Listeners must be registered at module top-level (not inside an async callback) so
@@ -21,6 +21,9 @@ onMessage(async (message) => {
     }
     case "command":
       await applyCommand(message);
+      break;
+    case "removedAck":
+      await onRemovedAck(message.nativeIds);
       break;
     default:
       break;

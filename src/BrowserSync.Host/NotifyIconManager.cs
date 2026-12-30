@@ -20,8 +20,11 @@ public sealed class NotifyIconManager : IDisposable
     public event EventHandler? QuitRequested;
     public event EventHandler<bool>? ToggleStartupRequested;
 
-    public NotifyIconManager()
+    private readonly string _name;
+
+    public NotifyIconManager(bool isTest = false)
     {
+        _name = isTest ? "BrowserSync TEST" : "BrowserSync";
         _statusItem = new ToolStripMenuItem("Not yet synced") { Enabled = false };
         _chromeCountItem = new ToolStripMenuItem("Chrome: not connected") { Enabled = false };
         _edgeCountItem = new ToolStripMenuItem("Edge: not connected") { Enabled = false };
@@ -51,7 +54,8 @@ public sealed class NotifyIconManager : IDisposable
         menu.Items.Add(_edgeCountItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(syncNowItem);
-        menu.Items.Add(_startupItem);
+        if (!isTest) // the Run key belongs to the real install
+            menu.Items.Add(_startupItem);
         menu.Items.Add(openLogsItem);
         menu.Items.Add(removeDuplicatesItem);
         menu.Items.Add(new ToolStripSeparator());
@@ -60,7 +64,7 @@ public sealed class NotifyIconManager : IDisposable
         _icon = new NotifyIcon
         {
             Icon = LoadAppIcon(),
-            Text = "BrowserSync",
+            Text = _name,
             ContextMenuStrip = menu,
             Visible = false,
         };
@@ -102,13 +106,14 @@ public sealed class NotifyIconManager : IDisposable
         _edgeCountItem.Text = Describe("Edge", stats.FirstOrDefault(s => s.BrowserKind == BrowserKind.Edge));
 
         var counts = stats.Select(s => s.BookmarkCount).Distinct().ToList();
-        _icon.Text = counts.Count == 1
-            ? $"BrowserSync — {counts[0]} bookmarks in sync"
-            : "BrowserSync";
+        _icon.Text = counts.Count == 1 && !stats.Any(s => s.ProfileRejected)
+            ? $"{_name} — {counts[0]} bookmarks in sync"
+            : _name;
     }
 
     private static string Describe(string label, ClientStats? stats) => stats is null
         ? $"{label}: not connected"
+        : stats.ProfileRejected ? $"{label}: NOT SYNCING - different profile, see logs"
         : $"{label}: {stats.BookmarkCount} bookmarks, {stats.FolderCount} folders";
 
     private static string FormatAgo(DateTime utc)

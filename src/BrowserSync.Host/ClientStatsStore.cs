@@ -4,7 +4,7 @@ using BrowserSync.Core.Data.Entities;
 namespace BrowserSync.Host;
 
 /// <summary>How many bookmarks each browser last reported, taken straight from its snapshot.</summary>
-public sealed record ClientStats(BrowserKind BrowserKind, int BookmarkCount, int FolderCount, DateTime ReportedAtUtc);
+public sealed record ClientStats(BrowserKind BrowserKind, int BookmarkCount, int FolderCount, DateTime ReportedAtUtc, bool ProfileRejected = false);
 
 /// <summary>
 /// Latest per-browser bookmark counts, shown in the tray menu. These come from what each

@@ -15,6 +15,7 @@ namespace BrowserSync.Core.Protocol;
 [JsonDerivedType(typeof(BookmarkEventMessage), "event")]
 [JsonDerivedType(typeof(SyncCommandMessage), "command")]
 [JsonDerivedType(typeof(AckMessage), "ack")]
+[JsonDerivedType(typeof(RemovedAckMessage), "removedAck")]
 [JsonDerivedType(typeof(ErrorMessage), "error")]
 public abstract class BsMessage
 {

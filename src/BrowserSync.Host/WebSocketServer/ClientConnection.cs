@@ -15,7 +15,15 @@ namespace BrowserSync.Host.WebSocketServer;
 /// serializes concurrent sends (a WebSocket cannot have two writes in flight at once).</summary>
 public sealed class ClientConnection(WebSocket socket, ILogger<ClientConnection> logger)
 {
+    private static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(10);
+    private const int MaxHeldEvents = 1000;
+
     private readonly SemaphoreSlim _sendLock = new(1, 1);
+
+    // Until a snapshot shows this is the profile the stored native IDs belong to, an event's
+    // native ID can't be trusted to mean what the store thinks it means, so events wait here.
+    private readonly List<BookmarkEventMessage> _heldEvents = [];
+    private bool _verified;
 
     public Guid ClientId { get; internal set; }
     public BrowserKind BrowserKind { get; private set; }
@@ -58,7 +66,16 @@ public sealed class ClientConnection(WebSocket socket, ILogger<ClientConnection>
                     continue;
 
                 await using var scope = scopeFactory.CreateAsyncScope();
-                await DispatchAsync(message, scope.ServiceProvider, registry, ct);
+                var services = scope.ServiceProvider;
+                try
+                {
+                    await services.GetRequiredService<SyncGate>().RunAsync(() => DispatchAsync(message, services, registry, ct), ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException and not WebSocketException)
+                {
+                    // One bad message must not cost the connection; reconciliation catches it up.
+                    logger.LogError(ex, "Failed to handle {MessageType} from client {ClientId}", message.GetType().Name, ClientId);
+                }
             }
         }
         catch (OperationCanceledException)
@@ -80,7 +97,10 @@ public sealed class ClientConnection(WebSocket socket, ILogger<ClientConnection>
                 BrowserKind = string.Equals(hello.Browser, "edge", StringComparison.OrdinalIgnoreCase)
                     ? BrowserKind.Edge
                     : BrowserKind.Chrome;
-                registry.Add(this);
+                registry.AddUnverified(this);
+                // Creates still unacknowledged on a previous connection won't be acknowledged now;
+                // the snapshot about to arrive shows whether they happened.
+                services.GetRequiredService<PendingCreateTracker>().ClearClient(ClientId);
                 logger.LogInformation("Client {ClientId} ({Browser}) connected", ClientId, BrowserKind);
                 await SendAsync(new HelloAckMessage { ClientId = ClientId, ServerTimeUtc = DateTime.UtcNow, RequestSnapshot = true }, ct);
                 break;
@@ -89,12 +109,20 @@ public sealed class ClientConnection(WebSocket socket, ILogger<ClientConnection>
                 await HandleSnapshotAsync(snapshot, services, registry, ct);
                 break;
 
+            case BookmarkEventMessage held when !_verified:
+                if (_heldEvents.Count < MaxHeldEvents)
+                    _heldEvents.Add(held);
+                break;
+
             case BookmarkEventMessage evt:
                 await HandleEventAsync(evt, services, registry, ct);
                 break;
 
             case AckMessage ack:
-                await services.GetRequiredService<SyncEngine>().ApplyAckAsync(ClientId, ack);
+                var ackEngine = services.GetRequiredService<SyncEngine>();
+                var changedMeanwhile = await ackEngine.ApplyAckAsync(ClientId, ack);
+                if (changedMeanwhile.Count > 0)
+                    await SendAsync(await ackEngine.BuildCommandForClientAsync(ClientId, changedMeanwhile), ct);
                 break;
         }
     }
@@ -102,12 +130,38 @@ public sealed class ClientConnection(WebSocket socket, ILogger<ClientConnection>
     private async Task HandleSnapshotAsync(SnapshotMessage snapshot, IServiceProvider services, ConnectionRegistry registry, CancellationToken ct)
     {
         var engine = services.GetRequiredService<SyncEngine>();
+
+        if (!_verified)
+        {
+            var heldRemovals = _heldEvents.Where(e => e.Op == BookmarkEventOp.Removed).ToList();
+            if (await engine.LooksLikeDifferentProfileAsync(ClientId, snapshot, heldRemovals.Select(e => e.NativeId).ToHashSet()))
+            {
+                logger.LogWarning(
+                    "Not syncing {Browser}: its bookmarks don't match the profile BrowserSync knows. If you meant to switch profile, quit BrowserSync, delete {Database} and start it again.",
+                    BrowserKind, AppPaths.DatabasePath);
+                RecordStats(services, snapshot, rejected: true);
+                return;
+            }
+
+            _verified = true;
+            registry.Add(this);
+
+            // Removals first, so those items are legitimately absent from the snapshot.
+            foreach (var removal in heldRemovals)
+                await HandleEventAsync(removal, services, registry, ct);
+        }
+
         var result = await engine.ReconcileAsync(ClientId, BrowserKind, snapshot);
 
         if (result.ForRequester.Ops.Count > 0)
             await SendAsync(result.ForRequester, ct);
 
         await FanOutAsync(engine, registry, result.ForOthers, ct);
+
+        var heldChanges = _heldEvents.Where(e => e.Op != BookmarkEventOp.Removed).ToList();
+        _heldEvents.Clear();
+        foreach (var change in heldChanges)
+            await HandleEventAsync(change, services, registry, ct);
 
         if (result.SnapshotTooIncompleteForDeletionInference)
         {
@@ -124,14 +178,15 @@ public sealed class ClientConnection(WebSocket socket, ILogger<ClientConnection>
     /// <summary>Records what this browser just reported holding, for the tray's per-browser
     /// counts. Taken from the snapshot rather than canonical state so the two browsers' numbers
     /// can be compared directly.</summary>
-    private void RecordStats(IServiceProvider services, SnapshotMessage snapshot)
+    private void RecordStats(IServiceProvider services, SnapshotMessage snapshot, bool rejected = false)
     {
         var tracked = snapshot.Nodes.Where(n => n.Role is null).ToList();
         services.GetRequiredService<ClientStatsStore>().Set(ClientId, new ClientStats(
             BrowserKind,
             tracked.Count(n => n.Kind == SnapshotNodeKind.Bookmark),
             tracked.Count(n => n.Kind == SnapshotNodeKind.Folder),
-            DateTime.UtcNow));
+            DateTime.UtcNow,
+            rejected));
     }
 
     /// <summary>Logs items this client's snapshot no longer reports. Reporting only — a past
@@ -188,6 +243,10 @@ public sealed class ClientConnection(WebSocket socket, ILogger<ClientConnection>
                 ct);
         }
 
+        // Only now may the extension forget the deletion: it has been applied, not just received.
+        if (evt.Op == BookmarkEventOp.Removed)
+            await SendAsync(new RemovedAckMessage { ClientId = ClientId, NativeIds = [evt.NativeId] }, ct);
+
         await FanOutAsync(engine, registry, result.ForOthers, ct);
     }
 
@@ -199,19 +258,34 @@ public sealed class ClientConnection(WebSocket socket, ILogger<ClientConnection>
         foreach (var other in registry.Others(ClientId))
         {
             var command = await engine.BuildCommandForClientAsync(other.ClientId, changes);
-            if (command.Ops.Count > 0)
+            if (command.Ops.Count == 0)
+                continue;
+
+            try
+            {
                 await other.SendAsync(command, ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                // The other browser's dead socket is not this one's problem; it catches up from
+                // its own snapshot when it reconnects.
+                logger.LogInformation(ex, "Could not deliver a change to client {ClientId}", other.ClientId);
+            }
         }
     }
 
     public async Task SendAsync(BsMessage message, CancellationToken ct)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(message, ProtocolJson.Options);
-        await _sendLock.WaitAsync(ct);
+        // Bounded because sends happen while holding SyncGate: one stuck browser must not stall
+        // the other. Cancelling a WebSocket send aborts the socket, so it then reconnects.
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(SendTimeout);
+        await _sendLock.WaitAsync(timeout.Token);
         try
         {
             if (socket.State == WebSocketState.Open)
-                await socket.SendAsync(bytes, WebSocketMessageType.Text, true, ct);
+                await socket.SendAsync(bytes, WebSocketMessageType.Text, true, timeout.Token);
         }
         finally
         {

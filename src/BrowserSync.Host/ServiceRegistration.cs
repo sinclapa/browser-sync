@@ -26,6 +26,9 @@ public static class ServiceRegistration
         services.AddSingleton<ConnectionRegistry>();
         services.AddSingleton<DuplicateReportStore>();
         services.AddSingleton<PendingDeletionTracker>();
+        services.AddSingleton<PendingCreateTracker>();
+        services.AddSingleton<SyncGate>();
+        services.AddSingleton<DuplicateCleanup>();
         services.AddSingleton<ClientStatsStore>();
         services.AddSingleton<IActivityLog, FileActivityLog>();
         services.AddSingleton<ReconciliationHostedService>();

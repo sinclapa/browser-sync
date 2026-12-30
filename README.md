@@ -9,7 +9,7 @@ See [`docs/architecture.md`](docs/architecture.md) for how it works and
 
 ## Prerequisites
 
-- .NET 8 SDK (or newer — an installed .NET 9 SDK builds `net8.0`-targeted projects fine)
+- .NET 10 SDK, or a newer SDK plus the .NET 10 Desktop and ASP.NET Core runtimes (`deploy.ps1` bundles the runtime, so the installed app needs neither)
 - Chrome and/or Edge with Developer mode enabled for extensions
 
 ## Installing (recommended)
@@ -54,37 +54,53 @@ The same `extension\` folder is loaded, unpacked, into both browsers:
 
 With the host already running, both extensions should connect within a second or two.
 
-## Manual end-to-end testing — protect your real bookmarks first
+## Testing without risking your bookmarks
 
-Do **not** test directly against your everyday bookmarks. Before any manual testing:
+```powershell
+.\scripts\test-mode.ps1          # -Reset starts over with fresh profiles
+```
 
-1. **Back up first.** In both browsers: bookmarks manager → ⋮ menu → **Export bookmarks**, and
-   save the HTML file somewhere outside this repo (e.g. `%USERPROFILE%\Desktop\bookmark-backups\`).
-2. **Test inside a dedicated folder.** In both browsers, create a top-level folder named
-   `BrowserSync-Test`, and do all create/rename/move/delete testing *inside that folder only*.
-3. Run through the scenarios: create/rename/move/delete propagation in both directions;
-   editing the same bookmark in both browsers within the same second (should converge, not
-   diverge); killing the host mid-edit and confirming reconciliation catches up on restart;
-   deleting a bookmark while the other browser is fully closed, then reopening it and confirming
-   the delete propagates instead of the item reappearing.
-4. When done, delete the `BrowserSync-Test` folder in both browsers (the delete will itself
-   sync) and confirm bookmarks match your pre-test export. If anything looks off, re-import the
-   backup HTML file to restore your original bookmarks exactly.
+This runs a second, separate BrowserSync next to the real one: its own port, its own data
+(`%LOCALAPPDATA%\BrowserSync-Test`), its own extension ID, and its own Chrome and Edge profiles.
+The first time, load `artifacts\extension-test` in both test windows as the script explains.
+Each host only accepts its own extension, so the two setups can't mix. Two things to know:
+
+- **Don't sign in** to the test profiles; that would bring your real bookmarks in.
+- A new Edge profile imports a *copy* of your Windows favourites. Yours aren't affected.
+
+Do **not** load the normal `extension\` folder into a spare profile instead: it would connect to
+the real host. (The host refuses a profile that doesn't match the one it knows, but that is a
+safety net, not a test setup.)
+
+Automated tests, none of which touch your data:
+
+```powershell
+dotnet test src\BrowserSync.Core.Tests
+dotnet test src\BrowserSync.Host.Tests
+node --test "tests/extension/*.test.mjs"                            # Node 22.7+
+.\scripts\test-mode.ps1 -BuildOnly; node tests/browser-e2e.mjs     # real headless browsers, ~30s
+```
+
+## Switching to a different browser profile
+
+The host remembers which browser profile it syncs, and if another one connects it refuses: the
+tray shows `NOT SYNCING - different profile`. If the change is intentional, quit BrowserSync,
+delete `%LOCALAPPDATA%\BrowserSync\browsersync.db` and start it again. Both browsers are then
+merged afresh, so bookmarks present in only one of them are copied to the other.
 
 ## Duplicate bookmarks
 
 Every time a browser sends a snapshot (on connect, and every periodic reconciliation), the host
 scans that browser's *raw* bookmark tree for exact duplicates — same parent folder, same title,
-same URL — and writes findings to `%LOCALAPPDATA%\BrowserSync\logs\duplicates-<browser>-<clientId>.json`.
+same URL (or, for folders, identical contents) — and writes findings to `%LOCALAPPDATA%\BrowserSync\logs\duplicates-<browser>-<clientId>.json`.
 This is the only way to find them: duplicates aren't tracked in the canonical store (that's what
 made them duplicates in the first place), so they can only be seen in what a browser actually
 reports.
 
 To act on them: check the log for a `Found N duplicate bookmark group(s)` warning (or the
 `duplicates-*.json` files) to see what's flagged, then click **Remove detected duplicates...**
-in the tray menu. For each duplicate group it keeps the oldest copy and sends a `remove` command
-for the rest to the browser that reported them — real deletions, so review the log first. Click
-**Sync now** beforehand if you want a fresh scan.
+in the tray menu. It scans again, lists what it would delete and asks first. It keeps the first
+copy in each group and removes the rest from the browser that reported them.
 
 ## Activity log
 
@@ -127,8 +143,8 @@ are **not** equally trustworthy:
 The reliable signal is made durable rather than best-effort: `onRemoved` writes to a persistent
 queue (`extension/src/pending-deletions.js`) *before* trying to send, so a delete survives the
 MV3 service worker being torn down and the host being offline. The queue is flushed on every
-connect, before the snapshot is sent, and entries are cleared only once confirmed written to an
-open socket. So genuine deletions propagate promptly without depending on absence-inference at all.
+connect, before the snapshot is sent, and entries are cleared only once the host confirms it has
+applied them. So genuine deletions propagate promptly without depending on absence-inference at all.
 
 Absence-inference remains only as a backstop for cases the queue can't cover (a profile restore,
 an extension reinstall). It is deliberately hobbled, because misreading a truncated snapshot as a
@@ -143,12 +159,6 @@ mass deletion previously destroyed large batches of real bookmarks:
    `%LOCALAPPDATA%\BrowserSync\logs\pending-local-deletions-<browser>-<clientId>.json` and logged
    as a warning, and that is all that happens to them. Nothing deletes on the strength of an
    item merely being absent.
-
-## Duplicate bookmarks
-
-```
-dotnet test src\BrowserSync.Core.Tests
-```
 
 ## Project layout
 

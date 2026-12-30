@@ -7,6 +7,7 @@ namespace BrowserSync.Host.WebSocketServer;
 public sealed class ConnectionRegistry
 {
     private readonly ConcurrentDictionary<Guid, ClientConnection> _connections = new();
+    private readonly ConcurrentDictionary<ClientConnection, byte> _unverified = new();
 
     public void Add(ClientConnection connection)
     {
@@ -22,13 +23,23 @@ public sealed class ConnectionRegistry
             _ = existing.CloseAsync();
 
         _connections[connection.ClientId] = connection;
+        _unverified.TryRemove(connection, out _);
     }
 
-    public void Remove(ClientConnection connection) =>
+    /// <summary>Connected, but not yet shown to be the browser profile this client ID belongs to.
+    /// Asked for snapshots, never sent changes, and unable to evict the verified connection.</summary>
+    public void AddUnverified(ClientConnection connection) => _unverified[connection] = 0;
+
+    public IReadOnlyCollection<ClientConnection> Unverified => _unverified.Keys.ToList();
+
+    public void Remove(ClientConnection connection)
+    {
+        _unverified.TryRemove(connection, out _);
         // Conditional remove: only evict the registry entry if it still points at THIS
         // connection. Otherwise an old connection's cleanup (running after Add() already
         // replaced it above) would wrongly evict the newer, valid connection.
         _connections.TryRemove(new KeyValuePair<Guid, ClientConnection>(connection.ClientId, connection));
+    }
 
     public IReadOnlyCollection<ClientConnection> All => _connections.Values.ToList();
 

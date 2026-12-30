@@ -12,6 +12,7 @@ const CONNECT_TIMEOUT_MS = 5000;
 let socket = null;
 let connectingPromise = null;
 let messageHandler = null;
+let handling = Promise.resolve();
 
 export function onMessage(handler) {
   messageHandler = handler;
@@ -71,7 +72,11 @@ async function connect() {
     } catch {
       return;
     }
-    messageHandler?.(message);
+    // One at a time: a snapshot built halfway through applying a command describes a state that
+    // never really existed, and two overlapping reorders scramble each other.
+    handling = handling
+      .then(() => messageHandler?.(message))
+      .catch((err) => console.error("[BrowserSync] failed to handle", message.type, err));
   });
 
   ws.addEventListener("close", () => {
